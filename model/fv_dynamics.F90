@@ -405,11 +405,6 @@ contains
        graupel = 6
        cld_amt = 7
       end select
-      if (.not. flagstruct%lugh_dyn) then
-       ! legacy (non-LUGH) cloud-fraction tracer index: nwat=3:4 -> 4, nwat=6:7 -> 7
-         if (nwat==3 .or. nwat==4) cld_amt = 4
-         if (nwat==6 .or. nwat==7) cld_amt = 7
-      endif
 #else
       if ( nwat==0 ) then
              sphum = 1

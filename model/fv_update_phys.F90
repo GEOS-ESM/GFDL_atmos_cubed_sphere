@@ -278,10 +278,6 @@ module fv_update_phys_mod
        graupel = 6
        cld_amt = 7
     end select
-    if (.not. flagstruct%lugh_dyn) then
-     ! legacy (non-LUGH) cloud-fraction tracer index: nwat=6:7 -> 7 (nwat=4 not handled)
-       if (nwat==6 .or. nwat==7) cld_amt = 7
-    endif
 #else
 !f1p
     conv_vmr_mmr(1:nq) = .false.

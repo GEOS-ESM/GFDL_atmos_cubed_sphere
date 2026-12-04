@@ -617,11 +617,6 @@ contains
         graupel = 6
         cld_amt = 7
        end select
-       if (.not. flagstruct%lugh_dyn) then
-        ! legacy (non-LUGH) cloud-fraction tracer index: nwat=3:4 -> 4, nwat=6:7 -> 7
-          if (nwat==3 .or. nwat==4) cld_amt = 4
-          if (nwat==6 .or. nwat==7) cld_amt = 7
-       endif
 #else
        liq_wat = get_tracer_index (MODEL_ATMOS, 'liq_wat')
        ice_wat = get_tracer_index (MODEL_ATMOS, 'ice_wat')
@@ -2927,6 +2922,7 @@ endif        ! end last_step check
        enddo
     endif
  endif
+
  end subroutine scalar_profile
 
 !>@brief Optimized vertical profile reconstruction:

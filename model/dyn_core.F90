@@ -843,19 +843,14 @@ contains
                                             
          ! --- 1. NON-BLOCKING CMAX REDUCTION START ---
          ! A. Compute and store local cmax_z for this processor
-         !$OMP parallel do default(none) shared(npz,is,ie,js,je,cx,cy,cmax_z,gridstruct,flagstruct) &
+         !$OMP parallel do default(none) shared(npz,is,ie,js,je,cx,cy,cmax_z,gridstruct) &
          !$OMP                           private(i,j,k,cmax)
          do k = 1, npz
              ! Compute local cmax_z (cx and cy are already hot in cache)
              cmax_z(k) = 0.             
              do j=js,je
                 do i=is,ie
-                  if ( (.not. flagstruct%lugh_dyn) .and. k < npz/6 ) then
-                     ! legacy: no sin_sg correction in the upper layers
-                     cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))
-                  else
-                     cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))+1.-gridstruct%sin_sg(i,j,5)
-                  endif
+                  cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))+1.-gridstruct%sin_sg(i,j,5)
                   cmax_z(k) = max( cmax_z(k), cmax )
                 enddo
              enddo
@@ -947,7 +942,7 @@ contains
 #ifndef SW_DYNAMICS
                                             call timing_on('UPDATE_DZ')
         call update_dz_d(nord_v, damp_vt, flagstruct%hord_tm, is, ie, js, je, npz, ng, npx, npy, gridstruct%area,  &
-                         gridstruct%rarea, dp_ref, zs, zh, crx, cry, xfx, yfx, delz, ws, rdt, flagstruct%dz_min, gridstruct, bd, flagstruct%lim_fac, flagstruct%lugh_dyn)
+                         gridstruct%rarea, dp_ref, zs, zh, crx, cry, xfx, yfx, delz, ws, rdt, flagstruct%dz_min, gridstruct, bd, flagstruct%lim_fac)
                                             call timing_off('UPDATE_DZ')
 
         if ( flagstruct%fv_debug ) &

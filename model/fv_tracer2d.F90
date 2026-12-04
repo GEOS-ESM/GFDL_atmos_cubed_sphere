@@ -994,18 +994,14 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
     ! --- 1. NON-BLOCKING CMAX REDUCTION START ---
     if ( q_split == 0 ) then
       ! A. Compute local cmax_z for this processor
-!$OMP parallel do default(none) shared(npz,is,ie,js,je,cx,cy,cmax_z,gridstruct,flagstruct) &
+!$OMP parallel do default(none) shared(npz,is,ie,js,je,cx,cy,cmax_z,gridstruct) &
 !$OMP                           private(i,j,k,cmax)
       do k = 1, npz
            ! Compute local cmax_z (cx and cy are already hot in cache)
            cmax_z(k) = 0.
            do j=js,je
               do i=is,ie
-                if ( (.not. flagstruct%lugh_dyn) .and. k < npz/6 ) then
-                   cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))
-                else
-                   cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))+1.-gridstruct%sin_sg(i,j,5)
-                endif
+                cmax = max(abs(cx(i,j,k)),abs(cy(i,j,k)))+1.-gridstruct%sin_sg(i,j,5)
                 cmax_z(k) = max( cmax_z(k), cmax )
               enddo
            enddo
