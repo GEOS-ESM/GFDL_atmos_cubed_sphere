@@ -401,7 +401,7 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
       character(len=128) :: error_msg
 
       real :: frac, rdt
-      integer :: maxsplt, ksplt(npz)
+      integer :: maxsplt, qsplt(npz)
       integer :: i,j,k,n,it,iq
 
       real :: cmax_k
@@ -479,8 +479,8 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
        endif
        maxsplt = 0
        do k=1,npz
-          ksplt(k) = int(1. + cmax(k))
-          maxsplt = max(maxsplt, ksplt(k))
+          qsplt(k) = int(1. + cmax(k))
+          maxsplt = max(maxsplt, qsplt(k))
        enddo
     else
        !-------------------------------------------------------
@@ -489,17 +489,17 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
        maxsplt = 0
        severe_violation = .false.
        do k=1,npz
-          ksplt(k) = q_split
-          maxsplt = max(maxsplt, ksplt(k))
-          if (cmax(k) > real(ksplt(k))) then
+          qsplt(k) = q_split
+          maxsplt = max(maxsplt, qsplt(k))
+          if (cmax(k) > real(qsplt(k))) then
              !-------------------------------
              ! mild violation → allow
              !-------------------------------
-             if (cmax(k) <= cfl_tol * real(ksplt(k))) then
+             if (cmax(k) <= cfl_tol * real(qsplt(k))) then
                 write(*,'(A,I4,A,F10.5,A,F10.5)') &
                    'Tracer CFL warning (mild): k=', k, &
                    ' cmax=', cmax(k), &
-                   ' ksplt(k)=', real(ksplt(k))
+                   ' qsplt(k)=', real(qsplt(k))
              !-------------------------------
              ! severe violation → fail
              !-------------------------------
@@ -508,7 +508,7 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
                 write(error_msg,'(A,I4,A,F10.5,A,F10.5)') &
                   'FATAL tracer_2d CFL violation at k=', k, &
                   ' cmax=', cmax(k), &
-                  ' ksplt(k)=', real(ksplt(k))
+                  ' qsplt(k)=', real(qsplt(k))
                 call mpp_error(FATAL, trim(error_msg))
              endif
           endif
@@ -517,14 +517,14 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
 
 !--------------------------------------------------------------------------------
 
-!$OMP parallel do default(none) shared(is,ie,js,je,isd,ied,jsd,jed,npz,cx,cx2,xfx,mfx,mfx2,cy,cy2,yfx,mfy,mfy2,cmax,ksplt) &
+!$OMP parallel do default(none) shared(is,ie,js,je,isd,ied,jsd,jed,npz,cx,cx2,xfx,mfx,mfx2,cy,cy2,yfx,mfy,mfy2,cmax,qsplt) &
 !$OMP                          private( frac )
     do k=1,npz
         mfx2(:,:,k)=mfx(:,:,k)
         mfy2(:,:,k)=mfy(:,:,k)
         cx2(:,:,k)=cx(:,:,k)
         cy2(:,:,k)=cy(:,:,k)
-        frac = 1.0 / real(ksplt(k))
+        frac = 1.0 / real(qsplt(k))
         do j=jsd,jed
            do i=is,ie+1
               cx2(i,j,k) = cx(i,j,k) * frac
@@ -568,11 +568,11 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
                        call timing_off('COMM_TOTAL')
 
 !$OMP parallel do default(none) shared(is,ie,js,je,isd,ied,jsd,jed,npz,dp1,mfx2,mfy2,rarea,nq,&
-!$OMP                                  area,xfx,yfx,q,cx2,cy2,npx,npy,hord,gridstruct,bd,it,ksplt,nord_tr,trdm,lim_fac,dpA) &
+!$OMP                                  area,xfx,yfx,q,cx2,cy2,npx,npy,hord,gridstruct,bd,it,qsplt,nord_tr,trdm,lim_fac,dpA) &
 !$OMP                          private(dp2, ra_x, ra_y, fx, fy, i, j, k, n, iq)
      do k=1,npz
 
-       if ( it <= ksplt(k) ) then
+       if ( it <= qsplt(k) ) then
 
          do j=js,je
             do i=is,ie
@@ -610,19 +610,19 @@ subroutine tracer_2d(q, dp1, mfx, mfy, cx, cy, cmax, imax_req, gridstruct, bd, d
            enddo
          enddo
 
-         if ( it /= ksplt(k) ) then
+         if ( it /= qsplt(k) ) then
             do j=js,je
                do i=is,ie
                   dp1(i,j,k) = dp2(i,j)
                enddo
             enddo
-         elseif (it == ksplt(k)) then
+         elseif (it == qsplt(k)) then
             if (present(dpA)) then
                dpA(:,:,k)=dp2
             end if
          endif
 
-       endif   ! ksplt(k)
+       endif   ! qsplt(k)
 
      enddo ! npz
 
