@@ -869,8 +869,9 @@ subroutine tracer_2d_nested(q, dp1, mfx, mfy, cx, cy, gridstruct, bd, domain, np
 
 subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
                                     gridstruct, flagstruct, bd, domain, &
-                                    npx, npy, npz,   &
-                                    nq, dt, q_split)
+                                    npx, npy, npz, &
+                                    nq, dt, q_split, &
+                                    ak, bk, ptop, remap_to_met_ple)
 
       use fv_mapz_mod,        only: mapn_tracer
       use fv_fill_mod,        only: fillz
@@ -893,6 +894,11 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
       real, intent(IN   ) :: mfx(bd%is:bd%ie,bd%js:bd%je,npz)        ! Mass Flux X-Dir
       real, intent(IN   ) :: mfy(bd%is:bd%ie,bd%js:bd%je,npz)        ! Mass Flux Y-Dir
       real, intent(INOUT) ::   q(bd%is:bd%ie,bd%js:bd%je,npz,nq)     ! Tracers
+
+      real,    optional, intent(IN) :: ak(npz+1), bk(npz+1)          ! Hybrid coefficients (top-down)
+      real,    optional, intent(IN) :: ptop                          ! Model top pressure [Pa]
+      logical, optional, intent(IN) :: remap_to_met_ple              ! Remap onto met pleA? Default .true.
+
 ! Local Arrays
       real ::   xL(bd%isd:bd%ied+1,bd%jsd:bd%jed  ,npz)  ! X-Dir for MPP Updates
       real ::   yL(bd%isd:bd%ied  ,bd%jsd:bd%jed+1,npz)  ! Y-Dir for MPP Updates
@@ -926,6 +932,22 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
 
       integer :: is,  ie,  js,  je
       integer :: isd, ied, jsd, jed
+
+      real    :: akL(npz+1), bkL(npz+1), ptopL
+      logical :: use_met_ple
+
+      use_met_ple = .true.
+      if (present(remap_to_met_ple)) use_met_ple = remap_to_met_ple
+      if (.not. use_met_ple) then
+         if (.not. (present(ak) .and. present(bk) .and. present(ptop))) &
+         call mpp_error(FATAL, 'offline_tracer_advection: ak, bk and ptop ' // &
+                               'are required when remap_to_met_ple is .false.')
+         akL   = ak
+         bkL   = bk
+         ptopL = ptop
+      else
+         akL = 0.; bkL = 0.; ptopL = 0.
+      endif
 
       is  = bd%is
       ie  = bd%ie
@@ -983,11 +1005,16 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
 !------------------------------------------------------------------
        kord_tracers = flagstruct%kord_tr
 !$OMP parallel do default(none) shared(is,ie,isd,ied,js,je,jsd,jed,npz,nq, &
-!$OMP                                  pleB,dpA,pleA,q3,flagstruct,kord_tracers) &
+!$OMP                                  pleB,dpA,pleA,q3,flagstruct,kord_tracers, &
+!$OMP                                  akL,bkL,ptopL,use_met_ple) &
 !$OMP                          private(i,j,k,pe1,dp1,pe2,dp2)
        do j=js,je
         ! pressures mapping from (dpA is new delp after tracer_2d)
-          pe1(:,1) = pleB(:,j,1)
+          if (use_met_ple) then
+             pe1(:,1) = pleB(:,j,1)
+          else
+             pe1(:,1) = ptopL
+          endif
           do k=2,npz+1
             pe1(:,k) = pe1(:,k-1) + dpA(:,j,k-1)
           enddo
@@ -995,7 +1022,19 @@ subroutine offline_tracer_advection(q, pleB, pleA, mfx, mfy, cx, cy, &
              dp1(:,k) = pe1(:,k+1) - pe1(:,k)
           enddo
         ! pressures mapping to
-          pe2 = pleA(:,j,:)
+          if (use_met_ple) then
+             ! Met pressure edges at the end of the step
+             pe2 = pleA(:,j,:)
+          else
+             ! Hybrid levels at the post-advection surface pressure. The column
+             ! range matches pe1, so column tracer mass is conserved by the
+             ! remap; the global scaling below still targets the pleA mass.
+             pe2(:,1)     = ptopL
+             pe2(:,npz+1) = pe1(:,npz+1)
+             do k=2,npz
+                pe2(:,k) = akL(k) + bkL(k)*pe1(:,npz+1)
+             enddo
+          endif
           do k=1,npz
              dp2(:,k) = pe2(:,k+1) - pe2(:,k)
           enddo
