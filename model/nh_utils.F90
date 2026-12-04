@@ -208,12 +208,13 @@ CONTAINS
 
 
   subroutine update_dz_d(ndif, damp, hord, is, ie, js, je, km, ng, npx, npy, area, rarea,   &
-                         dp0, zs, zh, crx, cry, xfx, yfx, delz, ws, rdt, dz_min, gridstruct, bd, lim_fac)
+                         dp0, zs, zh, crx, cry, xfx, yfx, delz, ws, rdt, dz_min, gridstruct, bd, lim_fac, lugh_dyn)
 
   type(fv_grid_bounds_type), intent(IN) :: bd
   integer, intent(in):: is, ie, js, je, ng, km, npx, npy
   integer, intent(in):: hord
   real, intent(in)   :: rdt, dz_min
+  logical, optional, intent(in) :: lugh_dyn   !< top-down monotonic enforcement of zh (LUGH); default .false.
   real, intent(in)   :: dp0(km)
   real, intent(in)   :: area(is-ng:ie+ng,js-ng:je+ng)
   real, intent(in)   :: rarea(is-ng:ie+ng,js-ng:je+ng)
@@ -229,6 +230,7 @@ CONTAINS
   real, intent(in) :: lim_fac
 !-----------------------------------------------------
 ! Local array:
+  logical :: topdown
   real, dimension(is:   ie+1, js-ng:je+ng,km+1):: crx_adv, xfx_adv
   real, dimension(is-ng:ie+ng,js:   je+1,km+1 ):: cry_adv, yfx_adv
   real, dimension(is:ie+1,js:je  ):: fx
@@ -307,17 +309,31 @@ CONTAINS
 
   enddo
 
-!$OMP parallel do default(none) shared(is,ie,js,je,km,ws,zs,zh,rdt,dz_min)
+  topdown = .false.
+  if (present(lugh_dyn)) topdown = lugh_dyn
+!$OMP parallel do default(none) shared(is,ie,js,je,km,ws,zs,zh,rdt,dz_min,topdown)
   do j=js, je
-     do k=2, km+1
-        do i=is, ie
+     if ( topdown ) then
+        do k=2, km+1
+           do i=is, ie
 ! Enforce monotonicity of height to prevent blowup
-           zh(i,j,k) = min( zh(i,j,k), zh(i,j,k-1) - dz_min )
+              zh(i,j,k) = min( zh(i,j,k), zh(i,j,k-1) - dz_min )
+           enddo
         enddo
-     enddo
-     do i=is,ie
-        ws(i,j) = ( zs(i,j) - zh(i,j,km+1) ) * rdt
-     enddo
+        do i=is,ie
+           ws(i,j) = ( zs(i,j) - zh(i,j,km+1) ) * rdt
+        enddo
+     else
+        do i=is,ie
+           ws(i,j) = ( zs(i,j) - zh(i,j,km+1) ) * rdt
+        enddo
+        do k=km, 1, -1
+           do i=is,ie
+! Enforce monotonicity of height to prevent blowup
+              zh(i,j,k) = max( zh(i,j,k), zh(i,j,k+1) + dz_min )
+           enddo
+        enddo
+     endif
   enddo
 
   end subroutine update_dz_d

@@ -891,6 +891,11 @@ module fv_arrays_mod
 
    logical :: gmao_bot_bc = .false.  !< Optional lower BC in remapping of T or TE from GMAO (true or false)
 
+   logical :: lugh_dyn = .false.     !< GMAO: set by FV_StateMod under DYN=LUGH. Selects the CAM tracer/nwat handling:
+                                     !< cld_amt tracer index only for nwat=4 and 7, tracer CFL (cmax) computed on every level
+                                     !< with the sin_sg correction, top-down monotonic enforcement of zh in update_dz_d.
+                                     !< When .false. the legacy behaviour is kept.
+
    logical :: z_tracer = .false.   !< Whether to transport sub-cycled tracers layer-by-layer,
                                    !< each with its own computed sub-cycling time step (if q_split = 0).
                                    !< This may improve efficiency for very large numbers of tracers.
