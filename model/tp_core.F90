@@ -103,6 +103,95 @@ module tp_core_mod
 
 contains
 
+!-----------------------------------------------------------------------
+! Horizontal advection scheme options (hord)
+!
+! The integer passed as hord to fv_tp_2d (iord/jord in xppm/yppm) selects
+! how the subgrid distribution in each cell is reconstructed and limited.
+! It is set by the namelist options hord_dp (air mass), hord_tr (tracers),
+! hord_tm (temperature) and hord_vt (vorticity and w). hord_mt (momentum)
+! uses xtp_u/ytp_v in sw_core.F90, which have their own implementation.
+!
+! fv_tp_2d applies the scheme in two passes (Lin and Rood 1996): an inner
+! cross-direction pass and an outer pass. Both use hord, except that
+! hord = 10 uses 8 for the inner pass.
+!
+! All options are piecewise parabolic (PPM; Colella and Woodward 1984).
+! bl and br are the left and right edge values minus the cell mean.
+!
+! |hord| < 7: edge values from unlimited 4th-order interpolation. A test
+!   in the cells next to each face decides whether the parabolic term is
+!   added to the 1st-order upwind flux. Negative values also clip the
+!   edge values at zero.
+!    1  parabolic term where |lim_fac*(bl+br)| < |bl-br|
+!    2  unlimited PPM, no test (not monotone)
+!    3  parabolic term where |bl+br| < |bl-br| upwind or
+!       3|bl+br| < |bl-br| downwind
+!    4  parabolic term where |bl+br| < |bl-br| in both cells or
+!       3|bl+br| < |bl-br| in either
+!    5  parabolic term where either cell is not an extremum (bl*br < 0)
+!   -5  5 plus the Lin and Rood (1996) positive-definite constraint
+!    6  parabolic term where 3|bl+br| < |bl-br| in either cell
+!       (bl*br < 0 test in the cells at cube edges)
+!   -6  6 with edge values clipped at zero
+!   Diffusivity: 2 < 5 < 3 < 4 < 6
+!
+! hord >= 7: edge values from the monotonized 4th-order interpolation of
+!   Colella and Woodward (1984), then:
+!    7  Lin and Rood (1996) positive-definite constraint, parabolic term
+!       only where bl*br < 0
+!    8  Lin's fast monotone constraint, |bl|,|br| <= 2|dm| (Lin 2004)
+!    9  no constraint on bl and br, plus positive-definite constraint
+!       (pert_ppm)
+!   10  Lin's modification of Huynh's 2nd constraint (Huynh 1996;
+!       Lin 2004). Monotone. The inner pass of fv_tp_2d uses 8.
+!   11  emulation of van Leer's 2nd scheme, |bl|,|br| <= ppm_fac*|dm|
+!   12  Lin and Rood (1996) positive-definite constraint
+!   13  same as 9
+!   14  10 plus positive-definite constraint (pert_ppm), in both passes
+!   15  10 in both passes
+!   Any other value >= 7 gives PPM with no constraint.
+!
+! History of the hord options in this repository (GEOS-ESM fork):
+!
+!   geos/v1.0.0 (2019-08) to geos/v1.5.0 (2022-09):
+!     |hord| < 8: 1-5 as above, except that -5 is 5 with edge values
+!         clipped at zero; 6 and 7 both use the test now used by 6,
+!         without the cube-edge fix
+!     8: fast monotone constraint
+!     11: van Leer emulation
+!     every other value >= 8 (9, 10, 12, 13, ...): Huynh constraint,
+!         with the inner pass of fv_tp_2d using 8 when hord = 10
+!     9 and 13: Huynh constraint plus pert_ppm
+!
+!   geos/v2.0.0 (2023-03) to geos/v2.3.0 (2023-04): as above, plus the
+!     cube-edge fix for 6 and 7.
+!
+!   geos/v2.4.0 (2023-05) onward (commits eade38a and 2351e5e): the
+!     options listed above, except 14 and 15. Changes from before:
+!     7 and 12 became Lin and Rood (1996) positive-definite; 9 and 13
+!     lost the Huynh constraint; -5 gained the positive-definite
+!     constraint.
+!
+!   This change: added 14 (old 9 and 13) and 15 (old 12).
+!
+! Default values (fv_arrays.F90), unchanged since geos/v1.0.0:
+!   hord_mt = hord_vt = hord_tm = hord_dp = 9, hord_tr = 12.
+!   Because of the renumbering, from geos/v2.4.0 on these defaults
+!   select different schemes: hord_dp = 9 changed from Huynh plus
+!   pert_ppm to unconstrained plus pert_ppm, and hord_tr = 12 from Huynh
+!   to Lin and Rood (1996) positive-definite. Models usually override
+!   the defaults, e.g. GEOS in FV_StateMod.F90 of FVdycoreCubed_GridComp.
+!
+! References:
+!   Colella, P., and P. R. Woodward, 1984: J. Comput. Phys., 54, 174-201.
+!   Huynh, H. T., 1996: Schemes and constraints for advection. Lecture
+!     Notes in Physics, 490, Springer, 498-503.
+!   Lin, S.-J., and R. B. Rood, 1996: Mon. Wea. Rev., 124, 2046-2070.
+!   Lin, S.-J., 2004: Mon. Wea. Rev., 132, 2293-2307.
+!   Putman, W. M., and S.-J. Lin, 2007: J. Comput. Phys., 227, 55-78.
+!-----------------------------------------------------------------------
+
 !>@brief The subroutine 'fv_tp_2d' contains the FV advection scheme
 !! \cite putman2007finite \cite lin1996multiflux. 
 !>@details It performs 1 time step of the forward advection.
@@ -559,10 +648,10 @@ contains
 
  else
 
-! Monotonic constraints:
+! Monotonic constraints (see the hord comment block above fv_tp_2d):
 ! ord = 8: PPM with Lin's PPM fast monotone constraint
-! ord = 10: PPM with Lin's modification of Huynh 2nd constraint
-! ord = 13: positive definite constraint
+! ord = 10, 14, 15: PPM with Lin's modification of Huynh 2nd constraint
+! ord = 9, 13, 14: positive definite constraint (pert_ppm)
 
     do i=is-2,ie+2
           xt = 0.25*(q1(i+1) - q1(i-1))
@@ -579,7 +668,7 @@ contains
           bl(i) = -sign(min(abs(xt), abs(al(i  )-q1(i))), xt)
           br(i) =  sign(min(abs(xt), abs(al(i+1)-q1(i))), xt)
        enddo
-    elseif ( iord==10 ) then
+    elseif ( iord==10 .or. iord==14 .or. iord==15 ) then
        do i=is1-2, ie1+1
           dq(i) = 2.*(q1(i+1) - q1(i))
        enddo
@@ -635,7 +724,7 @@ contains
        enddo
     endif
 ! Positive definite constraint:
-    if(iord==9 .or. iord==13) call pert_ppm(ie1-is1+1, q1(is1), bl(is1), br(is1), 0)
+    if(iord==9 .or. iord==13 .or. iord==14) call pert_ppm(ie1-is1+1, q1(is1), bl(is1), br(is1), 0)
 
     if (.not. nested .and. grid_type<3) then
       if ( is==1 ) then
@@ -970,9 +1059,10 @@ if ( jord < 7 ) then
    return
 
 else
-! Monotonic constraints:
+! Monotonic constraints (see the hord comment block above fv_tp_2d):
 ! ord = 8: PPM with Lin's PPM fast monotone constraint
-! ord > 8: PPM with Lin's modification of Huynh 2nd constraint
+! ord = 10, 14, 15: PPM with Lin's modification of Huynh 2nd constraint
+! ord = 9, 13, 14: positive definite constraint (pert_ppm)
 
   do j=js-2,je+2
      do i=ifirst,ilast
@@ -995,7 +1085,7 @@ else
              br(i,j) =  sign(min(abs(xt), abs(al(i,j+1)-q(i,j))), xt)
           enddo
        enddo
-  elseif ( jord==10 ) then
+  elseif ( jord==10 .or. jord==14 .or. jord==15 ) then
        do j=js1-2,je1+1
           do i=ifirst,ilast
              dq(i,j) = 2.*(q(i,j+1) - q(i,j))
@@ -1059,7 +1149,7 @@ else
           enddo
        enddo
   endif
-  if ( jord==9 .or. jord==13 ) then
+  if ( jord==9 .or. jord==13 .or. jord==14 ) then
 ! Positive definite constraint:
      do j=js1,je1
         call pert_ppm(ilast-ifirst+1, q(ifirst,j), bl(ifirst,j), br(ifirst,j), 0)

@@ -329,6 +329,8 @@ module fv_arrays_mod
                              !< positive-definite advection to control the appearance of
                              !< non-physical negative masses. 8 (fastest) or 10 (least diffusive)
                              !< are typically recommended.
+                             !< See the comment block above fv_tp_2d in tp_core.F90
+                             !< for the meaning of each hord value.
 
    integer :: kord_tr = 8   !< The vertical remapping scheme for tracers. The default is 8.
                             !< 9 or 11 recommended. It is often recommended to use the same
