@@ -843,6 +843,7 @@ contains
                                             
          ! --- 1. NON-BLOCKING CMAX REDUCTION START ---
          ! A. Compute and store local cmax_z for this processor
+         if ( .not. flagstruct%jason_tracer ) then
          !$OMP parallel do default(none) shared(npz,is,ie,js,je,cx,cy,cmax_z,gridstruct) &
          !$OMP                           private(i,j,k,cmax)
          do k = 1, npz
@@ -863,6 +864,7 @@ contains
               call timing_off('COMM_TRACER_MAX')
             call timing_off('COMM_TOTAL')
          endif
+         endif ! .not. jason_tracer: legacy tracer_2d_1L_ref computes its own cmax
 
          call timing_on('COMM_TOTAL')
            call timing_on('COMM_TRACER')

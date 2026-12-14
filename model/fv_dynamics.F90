@@ -119,7 +119,7 @@ module fv_dynamics_mod
    use constants_mod,       only: grav, pi=>pi_8, radius, hlv, rdgas, omega, rvgas, cp_vapor
    use dyn_core_mod,        only: dyn_core, del2_cubed, init_ijk_mem
    use fv_mapz_mod,         only: compute_total_energy, Lagrangian_to_Eulerian, moist_cv, moist_cp
-   use fv_tracer2d_mod,     only: tracer_2d, tracer_2d_1L, tracer_2d_nested
+   use fv_tracer2d_mod,     only: tracer_2d, tracer_2d_1L, tracer_2d_1L_ref, tracer_2d_nested
    use fv_grid_utils_mod,   only: cubed_to_latlon, c2l_ord2, g_sum
    use fv_fill_mod,         only: fill2D
    use fv_mp_mod,           only: is_master
@@ -251,6 +251,12 @@ contains
 ! R8 Courant number arrays
       real(kind=8) ::  cxR8(bd%is:bd%ie+1, bd%jsd:bd%jed, npz)
       real(kind=8) ::  cyR8(bd%isd:bd%ied ,bd%js:bd%je+1, npz)
+
+! Default-real copies for the legacy (JASON) tracer advection
+      real         ::  mfxL(bd%is:bd%ie+1, bd%js:bd%je,   npz)
+      real         ::  mfyL(bd%is:bd%ie  , bd%js:bd%je+1, npz)
+      real         ::  cxL(bd%is:bd%ie+1, bd%jsd:bd%jed, npz)
+      real         ::  cyL(bd%isd:bd%ied ,bd%js:bd%je+1, npz)
 
       integer :: imax_req
       real :: cmax_z(npz)
@@ -665,6 +671,14 @@ contains
                     domain, n_map==1, i_pack, last_step, diss_est,time_total)
                                            call timing_off('DYN_CORE')
 
+!MassFluxRoundoffControl
+      if ( flagstruct%jason_tracer ) then
+         mfxL=mfxR8
+         mfyL=mfyR8
+          cxL= cxR8
+          cyL= cyR8
+      endif
+
       if ( flagstruct%fv_debug ) then
          if(is_master()) write(6,*) ''
          if(is_master()) write(6,*) '------------------------------------'
@@ -725,7 +739,11 @@ contains
                         flagstruct%nord_tr, flagstruct%trdm2, &
                         k_split, neststruct, parent_grid, flagstruct%lim_fac)
        else
-         if ( flagstruct%z_tracer .and. q_split == 0 ) then
+         if ( flagstruct%z_tracer .and. q_split == 0 .and. flagstruct%jason_tracer ) then
+         call tracer_2d_1L_ref(q, dp1, mfxL, mfyL, cxL, cyL, gridstruct, bd, domain, npx, npy, npz, nq,    &
+                        flagstruct%hord_tr, mdt, idiag%id_divg, i_pack(10), &
+                        flagstruct%nord_tr, flagstruct%trdm2, flagstruct%lim_fac)
+         else if ( flagstruct%z_tracer .and. q_split == 0 ) then
          call tracer_2d_1L(q, dp1, mfxR8, mfyR8, cxR8, cyR8, cmax_z, imax_req, gridstruct, bd, domain, npx, npy, npz, nq,    &
                         flagstruct%hord_tr, mdt, idiag%id_divg, i_pack(10), &
                         flagstruct%nord_tr, flagstruct%trdm2, flagstruct%lim_fac)
@@ -804,10 +822,17 @@ contains
 #endif
 
 ! Accumulate the total Mass flux and Courant numbers for export
-         mfx = mfx + mfxR8
-         mfy = mfy + mfyR8
-          cx =  cx +  cxR8
-          cy =  cy +  cyR8
+         if ( flagstruct%jason_tracer ) then
+            mfx = mfx + mfxL
+            mfy = mfy + mfyL
+             cx =  cx +  cxL
+             cy =  cy +  cyL
+         else
+            mfx = mfx + mfxR8
+            mfy = mfy + mfyR8
+             cx =  cx +  cxR8
+             cy =  cy +  cyR8
+         endif
 
       if ( flagstruct%fv_debug ) then
          if(is_master()) write(6,*) ''
