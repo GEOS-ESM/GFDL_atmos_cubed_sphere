@@ -881,7 +881,7 @@ module fv_arrays_mod
                                  !< kord_tm no longer needs to be negative.
                                  !< WMP-NASA-GMAO UPDATE
 
-   logical :: jason_tracer = .false.  !< Legacy (JASON/L72) tracer advection: R4 mass fluxes, local cmax (tracer_2d_1L_ref)
+   logical :: legacy_tracer = .false.  !< Legacy (JASON, L72) tracer advection, see fv_tracer2d_legacy_mod (set by FV_Setup)
 
    integer :: gmao_remap = 0    !< Whether the vertical remapping uses GFDl or GMAO remap schemes
                                 !<     0: GFDL schemes

@@ -119,7 +119,8 @@ module fv_dynamics_mod
    use constants_mod,       only: grav, pi=>pi_8, radius, hlv, rdgas, omega, rvgas, cp_vapor
    use dyn_core_mod,        only: dyn_core, del2_cubed, init_ijk_mem
    use fv_mapz_mod,         only: compute_total_energy, Lagrangian_to_Eulerian, moist_cv, moist_cp
-   use fv_tracer2d_mod,     only: tracer_2d, tracer_2d_1L, tracer_2d_1L_ref, tracer_2d_nested
+   use fv_tracer2d_mod,     only: tracer_2d, tracer_2d_1L, tracer_2d_nested
+   use fv_tracer2d_legacy_mod, only: tracer_2d_1L_legacy
    use fv_grid_utils_mod,   only: cubed_to_latlon, c2l_ord2, g_sum
    use fv_fill_mod,         only: fill2D
    use fv_mp_mod,           only: is_master
@@ -252,11 +253,8 @@ contains
       real(kind=8) ::  cxR8(bd%is:bd%ie+1, bd%jsd:bd%jed, npz)
       real(kind=8) ::  cyR8(bd%isd:bd%ied ,bd%js:bd%je+1, npz)
 
-! Default-real copies for the legacy (JASON) tracer advection
-      real         ::  mfxL(bd%is:bd%ie+1, bd%js:bd%je,   npz)
-      real         ::  mfyL(bd%is:bd%ie  , bd%js:bd%je+1, npz)
-      real         ::  cxL(bd%is:bd%ie+1, bd%jsd:bd%jed, npz)
-      real         ::  cyL(bd%isd:bd%ied ,bd%js:bd%je+1, npz)
+! Default-real copies for the legacy (JASON) tracer advection, allocated only when flagstruct%legacy_tracer
+      real, allocatable ::  mfxL(:,:,:), mfyL(:,:,:), cxL(:,:,:), cyL(:,:,:)
 
       integer :: imax_req
       real :: cmax_z(npz)
@@ -620,6 +618,10 @@ contains
   endif
 
 !DryMassRoundoffControl
+  if (flagstruct%legacy_tracer) then
+      allocate(mfxL(is:ie+1,js:je,  npz), mfyL(is:ie,  js:je+1,npz))
+      allocate( cxL(is:ie+1,jsd:jed,npz),  cyL(isd:ied,js:je+1,npz))
+  endif
   allocate(dpx(is:ie,js:je,npz))
   dpx(:,:,:) = 0.0
   if (hydrostatic) then
@@ -672,7 +674,7 @@ contains
                                            call timing_off('DYN_CORE')
 
 !MassFluxRoundoffControl
-      if ( flagstruct%jason_tracer ) then
+      if ( flagstruct%legacy_tracer ) then
          mfxL=mfxR8
          mfyL=mfyR8
           cxL= cxR8
@@ -739,8 +741,8 @@ contains
                         flagstruct%nord_tr, flagstruct%trdm2, &
                         k_split, neststruct, parent_grid, flagstruct%lim_fac)
        else
-         if ( flagstruct%z_tracer .and. q_split == 0 .and. flagstruct%jason_tracer ) then
-         call tracer_2d_1L_ref(q, dp1, mfxL, mfyL, cxL, cyL, gridstruct, bd, domain, npx, npy, npz, nq,    &
+         if ( flagstruct%z_tracer .and. q_split == 0 .and. flagstruct%legacy_tracer ) then
+         call tracer_2d_1L_legacy(q, dp1, mfxL, mfyL, cxL, cyL, gridstruct, bd, domain, npx, npy, npz, nq,    &
                         flagstruct%hord_tr, mdt, idiag%id_divg, i_pack(10), &
                         flagstruct%nord_tr, flagstruct%trdm2, flagstruct%lim_fac)
          else if ( flagstruct%z_tracer .and. q_split == 0 ) then
@@ -822,7 +824,7 @@ contains
 #endif
 
 ! Accumulate the total Mass flux and Courant numbers for export
-         if ( flagstruct%jason_tracer ) then
+         if ( flagstruct%legacy_tracer ) then
             mfx = mfx + mfxL
             mfy = mfy + mfyL
              cx =  cx +  cxL
