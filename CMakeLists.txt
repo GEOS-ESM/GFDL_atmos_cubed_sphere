@@ -35,6 +35,7 @@ set (srcs
   model/nh_core.F90
   model/dyn_core.F90
   model/fv_tracer2d.F90
+  model/fv_tracer2d_legacy.F90
   model/fv_dynamics.F90
   tools/fv_io.F90
   tools/sim_nc_mod.F90
