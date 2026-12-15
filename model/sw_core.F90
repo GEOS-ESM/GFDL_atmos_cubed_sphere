@@ -926,12 +926,12 @@ module sw_core_mod
 
       do j=jsd,jed
          do i=is,ie
-            ra_x(i,j) = area(i,j) + xfx_adv(i,j) - xfx_adv(i+1,j)
+            ra_x(i,j) = area(i,j) + (xfx_adv(i,j) - xfx_adv(i+1,j))
          enddo
       enddo
       do j=js,je
          do i=isd,ied
-            ra_y(i,j) = area(i,j) + yfx_adv(i,j) - yfx_adv(i,j+1)
+            ra_y(i,j) = area(i,j) + (yfx_adv(i,j) - yfx_adv(i,j+1))
          enddo
       enddo
 
