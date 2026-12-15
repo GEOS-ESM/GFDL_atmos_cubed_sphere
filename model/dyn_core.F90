@@ -864,7 +864,7 @@ contains
               call timing_off('COMM_TRACER_MAX')
             call timing_off('COMM_TOTAL')
          endif
-         endif ! .not. legacy_tracer: legacy tracer_2d_1L_ref computes its own cmax
+         endif ! .not. legacy_tracer: tracer_2d_1L_legacy computes its own cmax
 
          call timing_on('COMM_TOTAL')
            call timing_on('COMM_TRACER')
