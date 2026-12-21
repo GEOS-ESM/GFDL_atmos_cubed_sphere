@@ -119,11 +119,276 @@ module fv_mapz_mod
   public compute_total_energy, Lagrangian_to_Eulerian, moist_cv, moist_cp,   &
          rst_remap, mappm, E_Flux, map_scalar, mapn_tracer
 
+!---- remap diagnostics (resource REMAP_DIAG; off by default, no effect on the solution) ----
+!  Accumulated over the vertical remap calls (k_split) of one dynamics step; FV_StateMod normalizes and exports them.
+!  Single-thread only (OMP_NUM_THREADS=1): the per-row work arrays below are shared.
+  public rmd_config, rmd_reset, rmd_on, rmd_nc, rmd_dT, rmd_err, rmd_sp0, rmd_sp1, rmd_lim, &
+         rmd_du, rmd_dv, rmd_eu, rmd_ev, rmd_cds, rmd_cdl, rmd_gapN, rmd_gapL, rmd_gthN, rmd_gthL, rmd_fix
+  logical :: rmd_on = .false.
+! REMAP_FIX (0 = original): 1 = double-precision ln p of the new edges (as geopk); 3 = layer-mean p**kappa for the T<->PT conversions
+! evaluated in double precision from the edge pressures at both ends of the remap
+  integer :: rmd_fix = 0
+  integer :: rmd_nc = 0                     ! remap calls in the current dynamics step
+  integer :: rmd_ncall = 0                  ! remap calls since the start of the run
+  integer :: rmd_dump_ncall = 0             ! >0: dump pre-remap columns of the first rmd_dump_ncall calls
+  integer :: rmd_dump_start = 0             ! first dumped call is rmd_dump_start+1
+  integer :: rmd_dump_pestride = 20, rmd_dump_ijstride = 4
+  character(len=256) :: rmd_dump_dir = '.'
+  integer :: rmd_unit = -1
+  logical :: rmd_open = .false.
+  real, allocatable :: rmd_dT(:,:,:), rmd_err(:,:,:), rmd_sp0(:,:,:), rmd_sp1(:,:,:), rmd_lim(:,:,:)
+  real, allocatable :: rmd_du(:,:,:), rmd_dv(:,:,:), rmd_eu(:,:,:), rmd_ev(:,:,:)
+  real, allocatable :: rmd_cds(:,:), rmd_cdl(:,:)
+  real, allocatable :: rmd_gapN(:,:,:), rmd_gapL(:,:,:), rmd_Tprev(:,:,:)
+  real, allocatable :: rmd_gthN(:,:,:), rmd_gthL(:,:,:), rmd_Thprev(:,:,:), rmd_pkzprev(:,:,:)
+  logical :: rmd_have_prev = .false., rmd_prev_last = .false.
+  real, allocatable :: rmd_Tb(:,:,:), rmd_pn1(:,:,:), rmd_dp1(:,:,:), rmd_lat(:,:), rmd_lon(:,:)
+  real, allocatable :: rmd_limcol(:,:)
+
 !---- version number -----
   character(len=128) :: version = '$Id$'
   character(len=128) :: tagname = '$Name$'
 
 contains
+
+!=====================================================================================
+! Remap diagnostics
+!=====================================================================================
+ subroutine rmd_config(on, dump_ncall, pestride, ijstride, dir, dump_start)
+   logical,          intent(in) :: on
+   integer,          intent(in) :: dump_ncall, pestride, ijstride, dump_start
+   character(len=*), intent(in) :: dir
+   rmd_on = on
+   rmd_dump_ncall = dump_ncall
+   rmd_dump_start = dump_start
+   rmd_dump_pestride = max(pestride,1)
+   rmd_dump_ijstride = max(ijstride,1)
+   rmd_dump_dir = dir
+ end subroutine rmd_config
+
+ subroutine rmd_init(is,ie,js,je,km)
+   integer, intent(in) :: is,ie,js,je,km
+   if (allocated(rmd_dT)) return
+   allocate( rmd_dT(is:ie,js:je,km), rmd_err(is:ie,js:je,km), rmd_sp0(is:ie,js:je,km), rmd_sp1(is:ie,js:je,km) )
+   allocate( rmd_lim(is:ie,js:je,km), rmd_du(is:ie,js:je,km), rmd_dv(is:ie,js:je,km) )
+   allocate( rmd_eu(is:ie,js:je,km), rmd_ev(is:ie,js:je,km), rmd_cds(is:ie,js:je), rmd_cdl(is:ie,js:je) )
+   allocate( rmd_Tb(is:ie,js:je,km), rmd_pn1(is:ie,km+1,js:je), rmd_dp1(is:ie,js:je,km) )
+   allocate( rmd_lat(is:ie,js:je), rmd_lon(is:ie,js:je), rmd_limcol(is:ie+1,km) )
+   allocate( rmd_gapN(is:ie,js:je,km), rmd_gapL(is:ie,js:je,km), rmd_Tprev(is:ie,js:je,km) )
+   rmd_gapN = 0.; rmd_gapL = 0.; rmd_Tprev = 0.
+   allocate( rmd_gthN(is:ie,js:je,km), rmd_gthL(is:ie,js:je,km), rmd_Thprev(is:ie,js:je,km), rmd_pkzprev(is:ie,js:je,km) )
+   rmd_gthN = 0.; rmd_gthL = 0.; rmd_Thprev = 0.; rmd_pkzprev = 1.
+   rmd_dT = 0.; rmd_err = 0.; rmd_sp0 = 0.; rmd_sp1 = 0.; rmd_lim = 0.; rmd_du = 0.; rmd_dv = 0.
+   rmd_eu = 0.; rmd_ev = 0.; rmd_cds = 0.; rmd_cdl = 0.; rmd_Tb = 0.; rmd_pn1 = 0.; rmd_dp1 = 0.
+   rmd_lat = 0.; rmd_lon = 0.; rmd_limcol = 0.
+ end subroutine rmd_init
+
+ subroutine rmd_reset()
+   rmd_nc = 0
+   if (.not. allocated(rmd_dT)) return
+   rmd_dT = 0.; rmd_err = 0.; rmd_sp0 = 0.; rmd_sp1 = 0.; rmd_lim = 0.; rmd_du = 0.; rmd_dv = 0.
+   rmd_eu = 0.; rmd_ev = 0.; rmd_cds = 0.; rmd_cdl = 0.; rmd_gapN = 0.; rmd_gapL = 0.; rmd_gthN = 0.; rmd_gthL = 0.
+ end subroutine rmd_reset
+
+! conservative first-order (overlap-weighted layer mean) remap of one column: x = layer edges (increasing)
+ subroutine rmd_fo(km, x1, q1, x2, q2)
+   integer, intent(in)  :: km
+   real,    intent(in)  :: x1(km+1), q1(km), x2(km+1)
+   real,    intent(out) :: q2(km)
+   integer :: k, l, ll
+   real    :: a, b, s, ws
+   l = 1
+   do k=1,km
+      do while (l < km .and. x1(l+1) <= x2(k))
+         l = l + 1
+      enddo
+      a = x2(k); s = 0.; ws = 0.; ll = l
+      do while (ll <= km)
+         b = min(x2(k+1), x1(ll+1))
+         if (b > a) then
+            s  = s  + (b-a)*q1(ll)
+            ws = ws + (b-a)
+            a = b
+         endif
+         if (x1(ll+1) >= x2(k+1)) exit
+         ll = ll + 1
+      enddo
+      if (ws > 0.) then
+         q2(k) = s/ws
+      else
+         q2(k) = q1(min(max(l,1),km))
+      endif
+   enddo
+ end subroutine rmd_fo
+
+! departure of each layer value from the interpolation of its two neighbours (ln p spaced): the 2dz measure
+ subroutine rmd_dep(km, lp, t, dep)
+   integer, intent(in)  :: km
+   real,    intent(in)  :: lp(km), t(km)
+   real,    intent(out) :: dep(km)
+   integer :: k
+   real    :: h0, h1
+   dep = 0.
+   do k=2,km-1
+      h0 = lp(k)   - lp(k-1)
+      h1 = lp(k+1) - lp(k)
+      dep(k) = t(k) - (h1*t(k-1) + h0*t(k+1))/(h0+h1)
+   enddo
+ end subroutine rmd_dep
+
+! before the T remap: virtual temperature (as the remap sees it) and Lagrangian edges
+ subroutine rmd_pre(is,ie,js,je,isd,ied,jsd,jed,km, pt, pk, peln, delp, akap, hydrostatic, gridstruct, pe)
+   integer, intent(in) :: is,ie,js,je,isd,ied,jsd,jed,km
+   real,    intent(in) :: pt(isd:ied,jsd:jed,km), delp(isd:ied,jsd:jed,km)
+   real,    intent(in) :: pk(is:ie,js:je,km+1), peln(is:ie,km+1,js:je), akap
+   real,    intent(in) :: pe(is-1:ie+1,km+1,js-1:je+1)
+   real(kind=8) :: a8
+   logical, intent(in) :: hydrostatic
+   type(fv_grid_type), intent(IN) :: gridstruct
+   integer :: i,j,k
+   if (.not. rmd_on .or. .not. hydrostatic) return
+   call rmd_init(is,ie,js,je,km)
+   a8 = real(akap,8)
+   do k=1,km
+      do j=js,je
+         do i=is,ie
+            if (rmd_fix >= 3) then
+               rmd_Tb(i,j,k) = pt(i,j,k)*real((real(pe(i,k+1,j),8)**a8 - real(pe(i,k,j),8)**a8) / &
+                               (a8*(log(real(pe(i,k+1,j),8)) - log(real(pe(i,k,j),8)))))
+            else
+               rmd_Tb(i,j,k)  = pt(i,j,k)*(pk(i,j,k+1)-pk(i,j,k))/(akap*(peln(i,k+1,j)-peln(i,k,j)))
+            endif
+            rmd_dp1(i,j,k) = delp(i,j,k)
+         enddo
+      enddo
+   enddo
+   if (rmd_have_prev) then
+      ! change of the virtual temperature between the previous remap and this one (Lagrangian phase, plus the
+      ! conversions and, after a last step, the physics); split by the kind of the previous remap
+      do k=1,km
+         do j=js,je
+            do i=is,ie
+               if (rmd_prev_last) then
+                  rmd_gapL(i,j,k) = rmd_gapL(i,j,k) + (rmd_Tb(i,j,k) - rmd_Tprev(i,j,k))
+                  rmd_gthL(i,j,k) = rmd_gthL(i,j,k) + (pt(i,j,k) - rmd_Thprev(i,j,k))*rmd_pkzprev(i,j,k)
+               else
+                  rmd_gapN(i,j,k) = rmd_gapN(i,j,k) + (rmd_Tb(i,j,k) - rmd_Tprev(i,j,k))
+                  rmd_gthN(i,j,k) = rmd_gthN(i,j,k) + (pt(i,j,k) - rmd_Thprev(i,j,k))*rmd_pkzprev(i,j,k)
+               endif
+            enddo
+         enddo
+      enddo
+   endif
+   do j=js,je
+      do k=1,km+1
+         do i=is,ie
+            rmd_pn1(i,k,j) = peln(i,k,j)
+         enddo
+      enddo
+      do i=is,ie
+         rmd_lon(i,j) = real(gridstruct%agrid(i,j,1)*180.d0/pi)
+         rmd_lat(i,j) = real(gridstruct%agrid(i,j,2)*180.d0/pi)
+      enddo
+   enddo
+ end subroutine rmd_pre
+
+! after the remap (pt = virtual temperature on the Eulerian layers, peln updated): accumulate the diagnostics
+ subroutine rmd_post(is,ie,js,je,isd,ied,jsd,jed,km, pt, peln, delp, hydrostatic, last_step, pkz)
+   integer, intent(in) :: is,ie,js,je,isd,ied,jsd,jed,km
+   real,    intent(in) :: pt(isd:ied,jsd:jed,km), delp(isd:ied,jsd:jed,km), peln(is:ie,km+1,js:je)
+   logical, intent(in) :: hydrostatic, last_step
+   real,    intent(in) :: pkz(is:ie,js:je,km)
+   integer :: i,j
+   real    :: pn1(km+1), pn2(km+1), tb(km), ta(km), tfo(km), lp(km), dep(km), s1, s2, c1, c2
+   if (.not. rmd_on .or. .not. hydrostatic) return
+   if (.not. allocated(rmd_Tb)) return
+   rmd_nc = rmd_nc + 1
+   rmd_ncall = rmd_ncall + 1
+   do j=js,je
+      do i=is,ie
+         pn1 = rmd_pn1(i,:,j); pn2 = peln(i,:,j); tb = rmd_Tb(i,j,:); ta = pt(i,j,1:km)
+         rmd_dT(i,j,:) = rmd_dT(i,j,:) + (ta - tb)
+         call rmd_fo(km, pn1, tb, pn2, tfo)
+         rmd_err(i,j,:) = rmd_err(i,j,:) + (ta - tfo)
+         lp = 0.5*(pn1(1:km)+pn1(2:km+1)); call rmd_dep(km, lp, tb, dep); rmd_sp0(i,j,:) = rmd_sp0(i,j,:) + dep
+         lp = 0.5*(pn2(1:km)+pn2(2:km+1)); call rmd_dep(km, lp, ta, dep); rmd_sp1(i,j,:) = rmd_sp1(i,j,:) + dep
+         s1 = sum(rmd_dp1(i,j,:)*tb);                   s2 = sum(delp(i,j,1:km)*ta)
+         c1 = sum((pn1(2:km+1)-pn1(1:km))*tb);          c2 = sum((pn2(2:km+1)-pn2(1:km))*ta)
+         rmd_cds(i,j) = rmd_cds(i,j) + (s2-s1)/s1
+         rmd_cdl(i,j) = rmd_cdl(i,j) + (c2-c1)/c1
+         rmd_Tprev(i,j,:) = ta
+         rmd_Thprev(i,j,:) = ta/pkz(i,j,:)
+         rmd_pkzprev(i,j,:) = pkz(i,j,:)
+      enddo
+   enddo
+   rmd_have_prev = .true.
+   rmd_prev_last = last_step
+ end subroutine rmd_post
+
+! limiter activity of the T remap of row j (flags were set by scalar_profile)
+ subroutine rmd_store_lim(is,ie,js,je,j,km)
+   integer, intent(in) :: is,ie,js,je,j,km
+   if (.not. rmd_on .or. .not. allocated(rmd_lim)) return
+   if (j < js .or. j > je) return
+   rmd_lim(is:ie,j,1:km) = rmd_lim(is:ie,j,1:km) + rmd_limcol(is:ie,1:km)
+ end subroutine rmd_store_lim
+
+! u (kind=1) or v (kind=2) remap of row j: increment and difference from the first-order remap
+ subroutine rmd_wind(kind, j, is, ie, js, je, km, pe1, pe2, qpre, qpost)
+   integer, intent(in) :: kind, j, is, ie, js, je, km
+   real,    intent(in) :: pe1(:,:), pe2(:,:), qpre(:,:), qpost(:,:)
+   integer :: ii, i, n
+   real    :: qfo(km)
+   if (.not. rmd_on .or. .not. allocated(rmd_dT)) return
+   call rmd_dump_cols(kind, j, is, ie, km, pe1, pe2, qpre, qpost)
+   if (j < js .or. j > je) return
+   n = ie - is + 1
+   do ii=1,n
+      i = is + ii - 1
+      call rmd_fo(km, pe1(ii,1:km+1), qpre(ii,1:km), pe2(ii,1:km+1), qfo)
+      if (kind == 1) then
+         rmd_du(i,j,:) = rmd_du(i,j,:) + (qpost(ii,1:km) - qpre(ii,1:km))
+         rmd_eu(i,j,:) = rmd_eu(i,j,:) + (qpost(ii,1:km) - qfo)
+      else
+         rmd_dv(i,j,:) = rmd_dv(i,j,:) + (qpost(ii,1:km) - qpre(ii,1:km))
+         rmd_ev(i,j,:) = rmd_ev(i,j,:) + (qpost(ii,1:km) - qfo)
+      endif
+   enddo
+ end subroutine rmd_wind
+
+! column dump for the offline remap tests: stream records, one per column
+!   int32 kind(0=T in ln p,1=u,2=v in Pa), call, pe, i, j, km;  real32 lon, lat, x1(km+1), x2(km+1), q_before(km), q_after(km)
+ subroutine rmd_dump_cols(kind, j, is, ie, km, x1, x2, q1, q2)
+   integer, intent(in) :: kind, j, is, ie, km
+   real,    intent(in) :: x1(:,:), x2(:,:), q1(:,:), q2(:,:)
+   integer :: ii, i, pe_
+   real    :: lonv, latv
+   character(len=512) :: fn
+   if (.not. rmd_on) return
+   if (rmd_dump_ncall <= 0 .or. rmd_ncall+1 <= rmd_dump_start .or. rmd_ncall+1 > rmd_dump_start+rmd_dump_ncall) return
+   pe_ = mpp_pe()
+   if (mod(pe_, rmd_dump_pestride) /= 0) return
+   if (mod(j, rmd_dump_ijstride) /= 0) return
+   if (.not. rmd_open) then
+      write(fn,'(a,"/rmd_dump.",i6.6,".bin")') trim(rmd_dump_dir), pe_
+      open(newunit=rmd_unit, file=trim(fn), access='stream', form='unformatted', status='replace')
+      rmd_open = .true.
+   endif
+   do ii=1,ie-is+1
+      i = is + ii - 1
+      if (mod(i, rmd_dump_ijstride) /= 0) cycle
+      lonv = -999.; latv = -999.
+      if (allocated(rmd_lat)) then
+         if (i>=lbound(rmd_lat,1) .and. i<=ubound(rmd_lat,1) .and. j>=lbound(rmd_lat,2) .and. j<=ubound(rmd_lat,2)) then
+            lonv = rmd_lon(i,j); latv = rmd_lat(i,j)
+         endif
+      endif
+      write(rmd_unit) int(kind,4), int(rmd_ncall+1,4), int(pe_,4), int(i,4), int(j,4), int(km,4),   &
+                      real(lonv,4), real(latv,4), real(x1(ii,1:km+1),4), real(x2(ii,1:km+1),4),      &
+                      real(q1(ii,1:km),4), real(q2(ii,1:km),4)
+   enddo
+   flush(rmd_unit)
+ end subroutine rmd_dump_cols
 
 !>@brief The subroutine 'Lagrangian_to_Eulerian' remaps deformed Lagrangian layers back to the reference Eulerian coordinate.
 !>@details It also includes the entry point for calling fast microphysical processes. This is typically calle on the k_split loop.
@@ -231,6 +496,8 @@ contains
   integer:: i,j,k
   integer:: nt, liq_wat, ice_wat, rainwat, snowwat, cld_amt, graupel, iq, n, kmp, kp, k_next
   logical:: remap_t, remap_pt, remap_te
+  integer:: l_fix
+  real(kind=8):: a8
 
 ! local versions of full pe/dpe arrays
   real, dimension(is-1:ie+1,km+1,js-1:je+1) ::  peO
@@ -238,6 +505,8 @@ contains
   real, dimension(is:ie,km,js:je) :: dpeO
 
   kord(ikord_tm) = kord_tm
+  l_fix = rmd_fix
+  a8 = real(akap,8)
   kord(ikord_wz) = kord_wz
   kord(ikord_mt) = kord_mt
 
@@ -319,14 +588,28 @@ contains
         snowwat = -1
         graupel = -1
         cld_amt = -1
-       case(3:4)
+       case(3)
+        liq_wat = 2
+        ice_wat = 3
+        rainwat = -1
+        snowwat = -1
+        graupel = -1
+        cld_amt = -1
+       case(4)
         liq_wat = 2
         ice_wat = 3
         rainwat = -1
         snowwat = -1
         graupel = -1
         cld_amt = 4
-       case(6:7)
+       case(6) 
+        liq_wat = 2
+        ice_wat = 3
+        rainwat = 4
+        snowwat = 5
+        graupel = 6
+        cld_amt = -1
+       case(7)
         liq_wat = 2
         ice_wat = 3
         rainwat = 4
@@ -352,6 +635,8 @@ contains
             call qs_init(kmp)
        endif
 
+      call rmd_pre(is,ie,js,je,isd,ied,jsd,jed,km, pt, pk, peln, delp, akap, hydrostatic, gridstruct, pe)
+
       call timing_on('Remap_GetT')
 
       if (remap_t) then
@@ -359,12 +644,17 @@ contains
 ! Note: pt at this stage is Theta_v
              if ( hydrostatic ) then
 ! Transform virtual pt to virtual Temp
-!$OMP parallel do default(none) shared(is,ie,js,je,km,pk,akap,peln,pt) &
+!$OMP parallel do default(none) shared(is,ie,js,je,km,pk,akap,peln,pt,pe,l_fix,a8) &
 !$OMP                           private(i,j,k)
                do k=1,km
                  do j=js,je
                    do i=is,ie
-                      pt(i,j,k) = pt(i,j,k)*(pk(i,j,k+1)-pk(i,j,k))/(akap*(peln(i,k+1,j)-peln(i,k,j)))
+                      if (l_fix >= 3) then
+                         pt(i,j,k) = pt(i,j,k)*real((real(pe(i,k+1,j),8)**a8 - real(pe(i,k,j),8)**a8) / &
+                                     (a8*(log(real(pe(i,k+1,j),8)) - log(real(pe(i,k,j),8)))))
+                      else
+                         pt(i,j,k) = pt(i,j,k)*(pk(i,j,k+1)-pk(i,j,k))/(akap*(peln(i,k+1,j)-peln(i,k,j)))
+                      endif
                    enddo
                  enddo
                enddo
@@ -524,6 +814,7 @@ contains
                            dpn1, dpn2,          &
                            is, ie, j, isd, ied, jsd, jed, 1, kord(ikord_tm), &
                            optional_top=gmao_top_bc, optional_bot=gmao_bot_bc)
+           call rmd_store_lim(is,ie,js,je,j,km)
            te(is:ie,j,:) = q2
          else
            call map_scalar(km,  pn1,  pt,       &
@@ -531,6 +822,8 @@ contains
                            dpn1, dpn2,          &
                            is, ie, j, isd, ied, jsd, jed, 1, kord(ikord_tm), q_min=t_min, &
                            optional_top=gmao_top_bc, optional_bot=gmao_bot_bc)
+           call rmd_store_lim(is,ie,js,je,j,km)
+           call rmd_dump_cols(0, j, is, ie, km, pn1(is:ie,1:km+1), pn2(is:ie,1:km+1), pt(is:ie,j,1:km), q2)
            pt(is:ie,j,:) = q2
          endif
       endif
@@ -705,6 +998,7 @@ contains
                       km, pe2,  u2,         &
                       dpe1, dpe2,           &
                       is, ie, j, isd, ied, jsd, jed+1, -1, kord(ikord_mt))
+      call rmd_wind(1, j, is, ie, js, je, km, pe1(is:ie,1:km+1), pe2(is:ie,1:km+1), u(is:ie,j,1:km), u2(is:ie,1:km))
       u(is:ie,j,:) = u2
       if (present(mfy)) then
          call map_scalar(km, pe1, mfy,      &
@@ -752,6 +1046,7 @@ contains
                       km, pe3, v2,               &
                       dpe0, dpe3, is, ie+1,      &
                       j, isd, ied+1, jsd, jed, -1, kord(ikord_mt))
+      call rmd_wind(2, j, is, ie, js, je, km, pe0(is:ie,1:km+1), pe3(is:ie,1:km+1), v(is:ie,j,1:km), v2(is:ie,1:km))
       v(is:ie+1,j,:) = v2
       if (present(mfx)) then
          call map_scalar(km, pe0, mfx,           &
@@ -783,7 +1078,7 @@ contains
 !$OMP                                  graupel,sphum,cappa,r_vir,rcp,cp,k1k,delp, &
 !$OMP                                  delz,akap,pkz,te,u,v,gridstruct, &
 !$OMP                                  ak,bk,nq,isd,ied,jsd,jed,fill, &
-!$OMP                                  hs,w,ws,do_omega,omga,rrg)    &
+!$OMP                                  hs,w,ws,do_omega,omga,rrg,l_fix,a8)    &
 !$OMP                          private(gz,cvm,kp,k_next,bkh,dpe2,   &
 !$OMP                                  pe2,pe3,pk2,pn2,phis,tpe,dlnp,tmp)
   do 2000 j=js,je
@@ -817,7 +1112,11 @@ contains
    enddo
    do k=2,km
       do i=is,ie
-         pn2(i,k) = log(pe2(i,k))
+         if (l_fix == 1 .or. l_fix == 2) then
+            pn2(i,k) = real(log(real(pe2(i,k),8)))
+         else
+            pn2(i,k) = log(pe2(i,k))
+         endif
          pk2(i,k) = exp(akap*pn2(i,k))
       enddo
    enddo
@@ -843,7 +1142,12 @@ contains
    if ( hydrostatic ) then
       do k=1,km
          do i=is,ie
-            pkz(i,j,k) = (pk(i,j,k+1)-pk(i,j,k))/(akap*(peln(i,k+1,j)-peln(i,k,j)))
+            if (l_fix >= 3) then
+               pkz(i,j,k) = real((real(pe2(i,k+1),8)**a8 - real(pe2(i,k),8)**a8) / &
+                            (a8*(log(real(pe2(i,k+1),8)) - log(real(pe2(i,k),8)))))
+            else
+               pkz(i,j,k) = (pk(i,j,k+1)-pk(i,j,k))/(akap*(peln(i,k+1,j)-peln(i,k,j)))
+            endif
          enddo
       enddo
       if (.not.remap_t) then
@@ -978,6 +1282,8 @@ contains
 2000  continue
 
       call timing_off('Remap_PressureVars')
+
+      call rmd_post(is,ie,js,je,isd,ied,jsd,jed,km, pt, peln, delp, hydrostatic, last_step, pkz)
 
 ! Do total energy conservation and fast saturation adjustment as requested
 ! and fill new PT (Theta_V) for next k_split step or export dry T
@@ -1129,12 +1435,23 @@ endif        ! end last_step check
                     dpln(i,j) = peln(i,k+1,j) - peln(i,k,j)
                  enddo
               enddo
-              call fv_sat_adj(abs(mdt), r_vir, is, ie, js, je, ng, hydrostatic, fast_mp_consv, &
-                             te(isd,jsd,k), q(isd,jsd,k,sphum), q(isd,jsd,k,liq_wat),   &
-                             q(isd,jsd,k,ice_wat), q(isd,jsd,k,rainwat),    &
-                             q(isd,jsd,k,snowwat), q(isd,jsd,k,graupel),    &
-                             hs ,dpln, delz(isd:,jsd:,k), pt(isd,jsd,k), delp(isd,jsd,k), &
-              cappa(isd:,jsd:,k), gridstruct%area_64, dtdt(is:,js:,k), out_dt, last_step, q(isd,jsd,k,cld_amt))
+              if (cld_amt > 0) then
+                 call fv_sat_adj(abs(mdt), r_vir, is, ie, js, je, ng, hydrostatic, fast_mp_consv, &
+                                te(isd,jsd,k), q(isd,jsd,k,sphum), q(isd,jsd,k,liq_wat),   &
+                                q(isd,jsd,k,ice_wat), q(isd,jsd,k,rainwat),    &
+                                q(isd,jsd,k,snowwat), q(isd,jsd,k,graupel),    &
+                                hs ,dpln, delz(isd:,jsd:,k), pt(isd,jsd,k), delp(isd,jsd,k), &
+                                cappa(isd:,jsd:,k), gridstruct%area_64, dtdt(is:,js:,k), out_dt, &
+                                last_step, q(isd,jsd,k,cld_amt))
+              else
+                 call fv_sat_adj(abs(mdt), r_vir, is, ie, js, je, ng, hydrostatic, fast_mp_consv, &
+                                te(isd,jsd,k), q(isd,jsd,k,sphum), q(isd,jsd,k,liq_wat),   &
+                                q(isd,jsd,k,ice_wat), q(isd,jsd,k,rainwat),    &
+                                q(isd,jsd,k,snowwat), q(isd,jsd,k,graupel),    &
+                                hs ,dpln, delz(isd:,jsd:,k), pt(isd,jsd,k), delp(isd,jsd,k), &
+                                cappa(isd:,jsd:,k), gridstruct%area_64, dtdt(is:,js:,k), out_dt, & 
+                                last_step)
+              endif
               if ( .not. hydrostatic  ) then
                  do j=js,je
                     do i=is,ie
@@ -1555,6 +1872,177 @@ endif        ! end last_step check
    integer i, k, l, m, k0
    integer LM1,LP0,LP1 
    logical gmao_bot, gmao_top
+   integer LP0_start  ! OPTIMIZATION: State tracking variable
+
+   ! Assuming these constants from context (1/3 and 2/3)
+   real, parameter :: r3 = 1.0/3.0
+   real, parameter :: r23 = 2.0/3.0
+
+                              gmao_bot=.false.
+   if (present(optional_bot)) gmao_bot=optional_bot
+
+                              gmao_top=.false.
+   if (present(optional_top)) gmao_top=optional_top
+
+   allocate ( q4(4,i1:i2,km) )
+
+   do k=1,km
+      do i=i1,i2
+         q4(1,i,k) = q1(i,j,k)
+      enddo
+   enddo
+   if ( kord >  7 ) then
+     if (present(q_min)) then
+       call scalar_profile( q4(1,i1,1), dpe1, km, i1, i2, iv, kord,  q_min, qs=q_bot)
+     else
+       call scalar_profile( q4(1,i1,1), dpe1, km, i1, i2, iv, kord, no_min, qs=q_bot)
+     endif
+   else
+     call ppm_profile( q4(1,i1,1), dpe1, km, i1, i2, iv, kord)
+   endif
+
+! Interpolate field onto target Pressures
+! ---------------------------------------
+   do i=i1,i2
+     k0 = 1
+     LP0_start = 1 ! OPTIMIZATION: Track the starting pressure index
+     
+     k_loop: do k=1,kn
+      LM1 = 1
+      LP0 = LP0_start ! Start from the previous k's index instead of 1
+      
+      do while( LP0.le.km )
+         if (pe1(i,LP0).lt.pe2(i,k)) then
+            LP0 = LP0+1
+         else
+            exit
+         endif
+      enddo
+      
+      LP0_start = LP0 ! Save the state for the next vertical level (k+1)
+      
+      LM1 = max(LP0-1,1)
+      LP0 = min(LP0, km)
+      
+! Entire grid below old ps
+! ----------------------------------------------------
+      if( gmao_bot .and. (pe2(i,k) .ge. pe1(i,km+1)) ) then
+            q2(i,k) = q1(i,j,km)
+! Extrapolate Linearly below last model level
+! ----------------------------------------------------
+      else if( gmao_bot .and. (LM1.eq.km .and. LP0.eq.km) ) then
+            pfac0=(pe2(i,k )-pe1(i,km  ))/(pe1(i,km)-pe1(i,km-1))
+            q2(i,k) = q1(i,j,km) + ( q1(i,j,km)-q1(i,j,km-1) )*pfac0
+! Interpolate Linearly between levels 1 => 2 and km-1 => km
+! -----------------------------------------------------------------
+      else if( gmao_bot .and. (LP0.eq.km) ) then
+            pfac0=(pe2(i,k  )-pe1(i,LP0))/(pe1(i,LM1)-pe1(i,LP0))
+            q2(i,k) = q1(i,j,LP0) + ( q1(i,j,LM1)-q1(i,j,LP0) )*pfac0
+! Extrapolate Linearly above first model level
+! ----------------------------------------------------
+      else if( gmao_top .and. (LM1.eq.1 .and. LP0.eq.1) ) then
+            pfac0=(pe2(i,k)-pe1(i,1))/(pe1(i,2)-pe1(i,1))
+            q2(i,k) = q1(i,j,1) + ( q1(i,j,2)-q1(i,j,1) )*pfac0
+! Interpolate Linearly between levels 1 => 2 and km-1 => km
+! -----------------------------------------------------------------
+      else if( gmao_top .and. (LM1.eq.1) ) then
+            pfac0=(pe2(i,k  )-pe1(i,LP0))/(pe1(i,LM1)-pe1(i,LP0))
+            q2(i,k) = q1(i,j,LP0) + ( q1(i,j,LM1)-q1(i,j,LP0) )*pfac0
+! Use standard FV3 remapping in between
+! ----------------------------------------------------
+      else
+         l_loop: do l=k0,km
+            ! locate the top edge: pe2(i,k)
+            if( pe2(i,k) >= pe1(i,l) .and. pe2(i,k) <= pe1(i,l+1) ) then
+               pl = (pe2(i,k)-pe1(i,l)) / dpe1(i,l)
+               if( pe2(i,k+1) <= pe1(i,l+1) ) then
+                  ! entire new grid is within the original grid
+                  pr = (pe2(i,k+1)-pe1(i,l)) / dpe1(i,l)
+                  pfac1 = (pr+pl)
+                  pfac2 = r3*(pr*pfac1+pl**2)
+                  q2(i,k) = q4(2,i,l) + 0.5*(q4(4,i,l)+q4(3,i,l)-q4(2,i,l))  &
+                             *pfac1-q4(4,i,l)*pfac2
+                  k0 = l
+                  cycle k_loop ! Replaces goto 555
+               else
+                  ! Fractional area...
+                  pfac0 = pe1(i,l+1)-pe2(i,k)
+                  pfac1 = (1.+pl)
+                  pfac2 = r3*(1.+pl*pfac1)
+                  qsum = pfac0*(q4(2,i,l)+0.5*(q4(4,i,l)+   &
+                            q4(3,i,l)-q4(2,i,l))*pfac1-q4(4,i,l)*pfac2)
+                  
+                  m_loop: do m=l+1,km
+                     ! locate the bottom edge: pe2(i,k+1)
+                     if( pe2(i,k+1) > pe1(i,m+1) ) then
+                        ! Whole layer
+                        qsum = qsum + dpe1(i,m)*q4(1,i,m)
+                     else
+                        dp = pe2(i,k+1)-pe1(i,m)
+                        esl = (dp / dpe1(i,m))
+                        pfac0 = (1.-r23*esl)
+                        qsum = qsum + dp*(q4(2,i,m)+0.5*esl*               &
+                                 (q4(3,i,m)-q4(2,i,m)+q4(4,i,m)*pfac0))
+                        k0 = m
+                        exit l_loop ! Replaces goto 123
+                     endif
+                  enddo m_loop
+                  
+                  exit l_loop ! Replaces goto 123
+               endif
+            endif
+         enddo l_loop
+         
+         ! Equivalent to 123 continue
+         q2(i,k) = qsum / dpe2(i,k)
+         
+      endif
+     enddo k_loop
+   enddo
+
+  deallocate( q4 )
+
+ end subroutine map_scalar
+
+ subroutine map_scalar_old( km,   pe1,    q1,           &
+                        kn,   pe2,    q2,           &
+                        dpe1, dpe2,   i1,  i2,      &
+                        j,  ibeg, iend, jbeg, jend, iv, kord, q_min, &
+                        q_bot, optional_bot, optional_top)
+! iv=1
+ integer, intent(in) :: i1                !< Starting longitude
+ integer, intent(in) :: i2                !< Finishing longitude
+ integer, intent(in) :: iv                !< Mode: 0 == constituents 1 == temp 2 == remap temp with cs scheme
+ integer, intent(in) :: kord              !< Method order
+ integer, intent(in) :: j                 !< Current latitude
+ integer, intent(in) :: ibeg, iend, jbeg, jend
+ integer, intent(in) :: km                !< Original vertical dimension
+ integer, intent(in) :: kn                !< Target vertical dimension
+ real, intent(in) ::  pe1(i1:i2,km+1)  !< pressure at layer edges from model top to bottom surface in the original vertical coordinate
+ real, intent(in) ::  pe2(i1:i2,kn+1)  !< pressure at layer edges from model top to bottom surface in the new vertical coordinate
+ real, intent(in) :: dpe1(i1:i2,km)    !< pressure thickness in the original vertical coordinate
+ real, intent(in) :: dpe2(i1:i2,kn)    !< pressure thickness in the new vertical coordinate
+ real, intent(in) ::    q1(ibeg:iend,jbeg:jend,1:km) !< Field input
+! INPUT/OUTPUT PARAMETERS:
+ real, intent(inout)::  q2(i1:i2,1:kn) !< Field output
+! Optional aruguments:
+ real, optional, intent(in):: q_min              !< minimum for scheme
+ real, optional, intent(in):: q_bot(i1:i2)       !< bottom BC
+ logical, optional, intent(in):: optional_bot    !< optional GMAO bottom BC
+ logical, optional, intent(in):: optional_top    !< optional GMAO top BC
+
+! DESCRIPTION:
+! IV = 0: constituents
+! pe1: pressure at layer edges (from model top to bottom surface)
+!      in the original vertical coordinate
+! pe2: pressure at layer edges (from model top to bottom surface)
+!      in the new vertical coordinate
+! LOCAL VARIABLES:
+   real, allocatable :: q4(:,:,:)
+   real    qsum, pl, pr, pfac0, pfac1, pfac2, dp, esl
+   integer i, k, l, m, k0
+   integer LM1,LP0,LP1 
+   logical gmao_bot, gmao_top
 
                               gmao_bot=.false.
    if (present(optional_bot)) gmao_bot=optional_bot
@@ -1668,9 +2156,127 @@ endif        ! end last_step check
 
   deallocate( q4 )
 
- end subroutine map_scalar
+ end subroutine map_scalar_old
 
  subroutine mapn_tracer(nq, km, pe1, pe2, q1, dp2, kord, j,     &
+                        i1, i2, isd, ied, jsd, jed, q_min, fill, qs)
+! INPUT PARAMETERS:
+      integer, intent(in):: km                !< vertical dimension
+      integer, intent(in):: j, nq, i1, i2
+      integer, intent(in):: isd, ied, jsd, jed
+      integer, intent(in):: kord(nq)
+      real, intent(in)::  pe1(i1:i2,km+1)     !< pressure at layer edges from model top to bottom surface in the original vertical coordinate
+      real, intent(in)::  pe2(i1:i2,km+1)     !< pressure at layer edges from model top to bottom surface in the new vertical coordinate
+      real, intent(in)::  dp2(i1:i2,km)
+      real, intent(in)::  q_min
+      logical, intent(in):: fill
+      real, intent(inout):: q1(isd:ied,jsd:jed,km,nq) ! Field input
+
+      real, optional, intent(in) ::   qs(i1:i2)
+
+! LOCAL VARIABLES:
+      real:: q4(4,i1:i2,km,nq)
+      real:: q2(i1:i2,km,nq) !< Field output
+      real:: qsum(nq)
+      real:: dp1(i1:i2,km)
+      real:: pl, pr, dp, esl, fac1, fac2
+      integer:: i, k, l, m, k0, iq
+
+      do k=1,km
+         do i=i1,i2
+            dp1(i,k) = pe1(i,k+1) - pe1(i,k)
+         enddo
+      enddo
+
+      do iq=1,nq
+         do k=1,km
+            do i=i1,i2
+               q4(1,i,k,iq) = q1(i,j,k,iq)
+            enddo
+         enddo
+         call scalar_profile( q4(1,i1,1,iq), dp1, km, i1, i2, 0, kord(iq), q_min, qs=qs)
+      enddo
+
+! Mapping
+! OPTIMIZATION: Replaced GOTOs with modern named loop exits/cycles for vectorization
+      do i=i1,i2
+         k0 = 1
+         
+         k_loop: do k=1,km
+            l_loop: do l=k0,km
+               ! locate the top edge: pe2(i,k)
+               if(pe2(i,k) >= pe1(i,l) .and. pe2(i,k) <= pe1(i,l+1)) then
+                  pl = (pe2(i,k)-pe1(i,l)) / dp1(i,l)
+                  
+                  if(pe2(i,k+1) <= pe1(i,l+1)) then
+                     ! entire new grid is within the original grid
+                     pr = (pe2(i,k+1)-pe1(i,l)) / dp1(i,l)
+                     fac1 = pr + pl
+                     fac2 = r3*(pr*fac1 + pl*pl)
+                     fac1 = 0.5*fac1
+                     do iq=1,nq
+                        q2(i,k,iq) = q4(2,i,l,iq) + (q4(4,i,l,iq)+q4(3,i,l,iq)-q4(2,i,l,iq))*fac1  &
+                                                  -  q4(4,i,l,iq)*fac2
+                     enddo
+                     k0 = l
+                     cycle k_loop ! Replaces goto 555
+                  else
+                     ! Fractional area...
+                     dp = pe1(i,l+1) - pe2(i,k)
+                     fac1 = 1. + pl
+                     fac2 = r3*(1.+pl*fac1)
+                     fac1 = 0.5*fac1
+                     do iq=1,nq
+                        qsum(iq) = dp*(q4(2,i,l,iq) + (q4(4,i,l,iq)+   &
+                                       q4(3,i,l,iq) - q4(2,i,l,iq))*fac1 - q4(4,i,l,iq)*fac2)
+                     enddo
+                     
+                     m_loop: do m=l+1,km
+                        ! locate the bottom edge: pe2(i,k+1)
+                        if(pe2(i,k+1) > pe1(i,m+1) ) then
+                           ! Whole layer..
+                           do iq=1,nq
+                              qsum(iq) = qsum(iq) + dp1(i,m)*q4(1,i,m,iq)
+                           enddo
+                        else
+                           dp = pe2(i,k+1)-pe1(i,m)
+                           esl = dp / dp1(i,m)
+                           fac1 = 0.5*esl
+                           fac2 = 1.-r23*esl
+                           do iq=1,nq
+                              qsum(iq) = qsum(iq) + dp*( q4(2,i,m,iq) + fac1*(         &
+                                         q4(3,i,m,iq)-q4(2,i,m,iq)+q4(4,i,m,iq)*fac2 ) )
+                           enddo
+                           k0 = m
+                           exit l_loop ! Replaces goto 123
+                        endif
+                     enddo m_loop
+                     
+                     exit l_loop ! Replaces goto 123 (if m_loop finished without exit)
+                  endif
+               endif
+            enddo l_loop
+            
+            ! 123 continue equivalent
+            do iq=1,nq
+               q2(i,k,iq) = qsum(iq) / dp2(i,k)
+            enddo
+         enddo k_loop
+      enddo
+
+  if (fill) call fillz(i2-i1+1, km, nq, q2, dp2)
+
+  do iq=1,nq
+     do k=1,km
+        do i=i1,i2
+           q1(i,j,k,iq) = q2(i,k,iq)
+        enddo
+     enddo
+  enddo
+
+ end subroutine mapn_tracer
+
+ subroutine mapn_tracer_old(nq, km, pe1, pe2, q1, dp2, kord, j,     &
                         i1, i2, isd, ied, jsd, jed, q_min, fill, qs)
 ! INPUT PARAMETERS:
       integer, intent(in):: km                !< vertical dimension
@@ -1781,7 +2387,7 @@ endif        ! end last_step check
      enddo
   enddo
 
- end subroutine mapn_tracer
+ end subroutine mapn_tracer_old
 
  subroutine remap_2d(km,   pe1,   q1,        &
                      kn,   pe2,   q2,        &
@@ -1876,9 +2482,452 @@ endif        ! end last_step check
  end subroutine remap_2d
 
 
+ subroutine scalar_profile(a4, delp, km, i1, i2, iv, kord, qmin, qs)
+! Optimized vertical profile reconstruction:
+! Latest: Apr 2008 S.-J. Lin, NOAA/GFDL
+ integer, intent(in):: i1, i2
+ integer, intent(in):: km      !< vertical dimension
+ integer, intent(in):: iv      !< iv =-1: winds iv = 0: positive definite scalars iv = 1: others
+ integer, intent(in):: kord
+ real, intent(in)   :: delp(i1:i2,km)     !< Layer pressure thickness
+ real, intent(inout):: a4(4,i1:i2,km)     !< Interpolated values
+ real, intent(in):: qmin
+ real, optional, intent(in) ::   qs(i1:i2)
+!-----------------------------------------------------------------------
+ logical, dimension(i1:i2,km):: extm, ext5, ext6
+ real  gam(i1:i2,km)
+ real    q(i1:i2,km+1)
+ real   d4(i1:i2)
+ real   bet, a_bot, grat
+ real   pmp_1, lac_1, pmp_2, lac_2, x0, x1
+ integer i, k, im
+ real   qu(i1:i2,km+1), rmd_tol
+
+ if ( iv .eq. -2 ) then
+      if (.not. present(qs)) call mpp_error (FATAL, 'fv_mapz::scalar_profile - qs is not present')
+      do i=i1,i2
+         gam(i,2) = 0.5
+           q(i,1) = 1.5*a4(1,i,1)
+      enddo
+      do k=2,km-1
+         do i=i1, i2
+                  grat = delp(i,k-1) / delp(i,k)
+                   bet =  2. + grat + grat - gam(i,k)
+                q(i,k) = (3.*(a4(1,i,k-1)+a4(1,i,k)) - q(i,k-1))/bet
+            gam(i,k+1) = grat / bet
+         enddo
+      enddo
+      do i=i1,i2
+            grat = delp(i,km-1) / delp(i,km)
+         q(i,km) = (3.*(a4(1,i,km-1)+a4(1,i,km)) - grat*qs(i) - q(i,km-1)) /  &
+                   (2. + grat + grat - gam(i,km))
+         q(i,km+1) = qs(i)
+      enddo
+      do k=km-1,1,-1
+        do i=i1,i2
+           q(i,k) = q(i,k) - gam(i,k+1)*q(i,k+1)
+        enddo
+      enddo
+ else
+  do i=i1,i2
+         grat = delp(i,2) / delp(i,1)   ! grid ratio
+          bet = grat*(grat+0.5)
+       q(i,1) = ( (grat+grat)*(grat+1.)*a4(1,i,1) + a4(1,i,2) ) / bet
+     gam(i,1) = ( 1. + grat*(grat+1.5) ) / bet
+  enddo
+
+  do k=2,km
+     do i=i1,i2
+           d4(i) = delp(i,k-1) / delp(i,k)
+             bet =  2. + d4(i) + d4(i) - gam(i,k-1)
+          q(i,k) = ( 3.*(a4(1,i,k-1)+d4(i)*a4(1,i,k)) - q(i,k-1) )/bet
+        gam(i,k) = d4(i) / bet
+     enddo
+  enddo
+
+  do i=i1,i2
+         a_bot = 1. + d4(i)*(d4(i)+1.5)
+     q(i,km+1) = (2.*d4(i)*(d4(i)+1.)*a4(1,i,km)+a4(1,i,km-1)-a_bot*q(i,km))  &
+               / ( d4(i)*(d4(i)+0.5) - a_bot*gam(i,km) )
+  enddo
+
+  do k=km,1,-1
+     do i=i1,i2
+        q(i,k) = q(i,k) - gam(i,k)*q(i,k+1)
+     enddo
+  enddo
+ endif
+
+! remap diagnostics: unconstrained cubic edges (before any limiter)  [rmd_unconstrained]
+ if (rmd_on) qu(i1:i2,1:km+1) = q(i1:i2,1:km+1)
+
+!----- Perfectly linear scheme --------------------------------
+ if ( abs(kord) > 16 ) then
+  do k=1,km
+     do i=i1,i2
+        a4(2,i,k) = q(i,k  )
+        a4(3,i,k) = q(i,k+1)
+        a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+     enddo
+  enddo
+  return
+ endif
+!----- Perfectly linear scheme --------------------------------
+
+!------------------
+! Apply constraints
+!------------------
+  im = i2 - i1 + 1
+
+! Apply *large-scale* constraints
+  do i=i1,i2
+     q(i,2) = min( q(i,2), max(a4(1,i,1), a4(1,i,2)) )
+     q(i,2) = max( q(i,2), min(a4(1,i,1), a4(1,i,2)) )
+  enddo
+
+  do k=2,km
+     do i=i1,i2
+        gam(i,k) = a4(1,i,k) - a4(1,i,k-1)
+     enddo
+  enddo
+
+! Interior:
+  do k=3,km-1
+     do i=i1,i2
+        if ( gam(i,k-1)*gam(i,k+1)>0. ) then
+! Apply large-scale constraint to ALL fields if not local max/min
+             q(i,k) = min( q(i,k), max(a4(1,i,k-1),a4(1,i,k)) )
+             q(i,k) = max( q(i,k), min(a4(1,i,k-1),a4(1,i,k)) )
+        else
+          if ( gam(i,k-1) > 0. ) then
+! There exists a local max
+               q(i,k) = max(q(i,k), min(a4(1,i,k-1),a4(1,i,k)))
+          else
+! There exists a local min
+               q(i,k) = min(q(i,k), max(a4(1,i,k-1),a4(1,i,k)))
+               if ( iv==0 ) q(i,k) = max(0., q(i,k))
+          endif
+        endif
+     enddo
+  enddo
+
+! Bottom:
+  do i=i1,i2
+     q(i,km) = min( q(i,km), max(a4(1,i,km-1), a4(1,i,km)) )
+     q(i,km) = max( q(i,km), min(a4(1,i,km-1), a4(1,i,km)) )
+  enddo
+
+  do k=1,km
+     do i=i1,i2
+        a4(2,i,k) = q(i,k  )
+        a4(3,i,k) = q(i,k+1)
+     enddo
+  enddo
+
+  do k=1,km
+     if ( k==1 .or. k==km ) then
+       do i=i1,i2
+          extm(i,k) = (a4(2,i,k)-a4(1,i,k)) * (a4(3,i,k)-a4(1,i,k)) > 0.
+       enddo
+     else
+       do i=i1,i2
+          extm(i,k) = gam(i,k)*gam(i,k+1) < 0.
+       enddo
+     endif
+     if ( abs(kord) > 9 ) then
+       do i=i1,i2
+          x0 = 2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k))
+          x1 = abs(a4(2,i,k)-a4(3,i,k))
+          a4(4,i,k) = 3.*x0
+          ext5(i,k) = abs(x0) > x1
+          ext6(i,k) = abs(a4(4,i,k)) > x1
+       enddo
+     endif
+  enddo
+
+!---------------------------
+! Apply subgrid constraints:
+!---------------------------
+! f(s) = AL + s*[(AR-AL) + A6*(1-s)]         ( 0 <= s  <= 1 )
+! Top 2 and bottom 2 layers always use monotonic mapping
+
+  if ( iv==0 ) then
+     do i=i1,i2
+        a4(2,i,1) = max(0., a4(2,i,1))
+     enddo
+  elseif ( iv==-1 ) then
+      do i=i1,i2
+         if ( a4(2,i,1)*a4(1,i,1) <= 0. ) a4(2,i,1) = 0.
+      enddo
+  elseif ( iv==2 ) then
+     do i=i1,i2
+        a4(2,i,1) = a4(1,i,1)
+        a4(3,i,1) = a4(1,i,1)
+        a4(4,i,1) = 0.
+     enddo
+  endif
+
+  if ( iv/=2 ) then
+     do i=i1,i2
+        a4(4,i,1) = 3.*(2.*a4(1,i,1) - (a4(2,i,1)+a4(3,i,1)))
+     enddo
+     call cs_limiters(im, extm(i1,1), a4(1,i1,1), 1)
+  endif
+
+! k=2
+   do i=i1,i2
+      a4(4,i,2) = 3.*(2.*a4(1,i,2) - (a4(2,i,2)+a4(3,i,2)))
+   enddo
+   call cs_limiters(im, extm(i1,2), a4(1,i1,2), 2)
+
+
+!-------------------------------------
+! Huynh's 2nd constraint for interior:
+!-------------------------------------
+! OPTIMIZATION: Hoisted kord select block outside the vertical loop. Loop Fusion applied where possible.
+  select case(abs(kord))
+
+  case (0:8)
+     do k=3,km-2
+        do i=i1,i2
+           ! Left  edges
+           pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+           lac_1 = pmp_1 + 1.5*gam(i,k+2)
+           a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),   &
+                                          max(a4(1,i,k), pmp_1, lac_1) )
+           ! Right edges
+           pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+           lac_2 = pmp_2 - 1.5*gam(i,k-1)
+           a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),    &
+                                          max(a4(1,i,k), pmp_2, lac_2) )
+           ! Fused
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (9)
+     do k=3,km-2
+        do i=i1,i2
+           if ( extm(i,k) .and. extm(i,k-1) ) then
+               a4(2,i,k) = a4(1,i,k)
+               a4(3,i,k) = a4(1,i,k)
+               a4(4,i,k) = 0.
+           else if ( extm(i,k) .and. extm(i,k+1) ) then
+               a4(2,i,k) = a4(1,i,k)
+               a4(3,i,k) = a4(1,i,k)
+               a4(4,i,k) = 0.
+           else if ( extm(i,k) .and. a4(1,i,k)<qmin ) then
+               a4(2,i,k) = a4(1,i,k)
+               a4(3,i,k) = a4(1,i,k)
+               a4(4,i,k) = 0.
+           else
+             a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+             if( abs(a4(4,i,k)) > abs(a4(2,i,k)-a4(3,i,k)) ) then
+                   pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                   lac_1 = pmp_1 + 1.5*gam(i,k+2)
+               a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),  &
+                                              max(a4(1,i,k), pmp_1, lac_1) )
+                   pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                   lac_2 = pmp_2 - 1.5*gam(i,k-1)
+               a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),  &
+                                              max(a4(1,i,k), pmp_2, lac_2) )
+               a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+             endif
+           endif
+        enddo
+     enddo
+
+  case (10)
+     do k=3,km-2
+        do i=i1,i2
+           if( ext5(i,k) ) then
+               if( ext5(i,k-1) .or. ext5(i,k+1) ) then
+                    a4(2,i,k) = a4(1,i,k)
+                    a4(3,i,k) = a4(1,i,k)
+               elseif ( ext6(i,k-1) .or. ext6(i,k+1) ) then
+                    pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                    lac_1 = pmp_1 + 1.5*gam(i,k+2)
+                    a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),  &
+                                                   max(a4(1,i,k), pmp_1, lac_1) )
+                    pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                    lac_2 = pmp_2 - 1.5*gam(i,k-1)
+                    a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),  &
+                                                   max(a4(1,i,k), pmp_2, lac_2) )
+               endif
+           elseif( ext6(i,k) ) then
+               if( ext5(i,k-1) .or. ext5(i,k+1) ) then
+                   pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                   lac_1 = pmp_1 + 1.5*gam(i,k+2)
+                   a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),  &
+                                                  max(a4(1,i,k), pmp_1, lac_1) )
+                   pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                   lac_2 = pmp_2 - 1.5*gam(i,k-1)
+                   a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),  &
+                                                  max(a4(1,i,k), pmp_2, lac_2) )
+               endif
+           endif
+           ! Fused
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (12)
+     do k=3,km-2
+        do i=i1,i2
+           if( extm(i,k) ) then
+               a4(2,i,k) = a4(1,i,k)
+               a4(3,i,k) = a4(1,i,k)
+               a4(4,i,k) = 0.
+           else
+             a4(4,i,k) = 6.*a4(1,i,k) - 3.*(a4(2,i,k)+a4(3,i,k))
+             if( abs(a4(4,i,k)) > abs(a4(2,i,k)-a4(3,i,k)) ) then
+                   pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                   lac_1 = pmp_1 + 1.5*gam(i,k+2)
+               a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),  &
+                                              max(a4(1,i,k), pmp_1, lac_1) )
+                   pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                   lac_2 = pmp_2 - 1.5*gam(i,k-1)
+               a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),  &
+                                              max(a4(1,i,k), pmp_2, lac_2) )
+               a4(4,i,k) = 6.*a4(1,i,k) - 3.*(a4(2,i,k)+a4(3,i,k))
+             endif
+           endif
+        enddo
+     enddo
+
+  case (13)
+     do k=3,km-2
+        do i=i1,i2
+           if( ext6(i,k) ) then
+              if ( ext6(i,k-1) .and. ext6(i,k+1) ) then
+                  a4(2,i,k) = a4(1,i,k)
+                  a4(3,i,k) = a4(1,i,k)
+              endif
+           endif
+           ! Fused
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (14)
+     do k=3,km-2
+        do i=i1,i2
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (15)
+     do k=3,km-2
+        do i=i1,i2
+           if ( ext5(i,k) .and. ext5(i,k-1) ) then
+                a4(2,i,k) = a4(1,i,k)
+                a4(3,i,k) = a4(1,i,k)
+           else if ( ext5(i,k) .and. ext5(i,k+1) ) then
+                a4(2,i,k) = a4(1,i,k)
+                a4(3,i,k) = a4(1,i,k)
+           else if ( ext5(i,k) .and. a4(1,i,k)<qmin ) then
+                a4(2,i,k) = a4(1,i,k)
+                a4(3,i,k) = a4(1,i,k)
+           elseif( ext6(i,k) ) then
+                   pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                   lac_1 = pmp_1 + 1.5*gam(i,k+2)
+               a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),  &
+                                              max(a4(1,i,k), pmp_1, lac_1) )
+                   pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                   lac_2 = pmp_2 - 1.5*gam(i,k-1)
+               a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),  &
+                                              max(a4(1,i,k), pmp_2, lac_2) )
+           endif
+           ! Fused
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (16)
+     do k=3,km-2
+        do i=i1,i2
+           if( ext5(i,k) ) then
+              if ( ext5(i,k-1) .or. ext5(i,k+1) ) then
+                  a4(2,i,k) = a4(1,i,k)
+                  a4(3,i,k) = a4(1,i,k)
+              elseif ( ext6(i,k-1) .or. ext6(i,k+1) ) then
+                  pmp_1 = a4(1,i,k) - 2.*gam(i,k+1)
+                  lac_1 = pmp_1 + 1.5*gam(i,k+2)
+                  a4(2,i,k) = min(max(a4(2,i,k), min(a4(1,i,k), pmp_1, lac_1)),   &
+                                      max(a4(1,i,k), pmp_1, lac_1) )
+                  pmp_2 = a4(1,i,k) + 2.*gam(i,k)
+                  lac_2 = pmp_2 - 1.5*gam(i,k-1)
+                  a4(3,i,k) = min(max(a4(3,i,k), min(a4(1,i,k), pmp_2, lac_2)),    &
+                                      max(a4(1,i,k), pmp_2, lac_2) )
+              endif
+           endif
+           ! Fused
+           a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+        enddo
+     enddo
+
+  case (11) ! Evaluates the leftover abs(kord) < 16 criteria not caught by above 
+     do k=3,km-2
+        do i=i1,i2
+          if ( ext5(i,k) .and. (ext5(i,k-1).or.ext5(i,k+1).or.a4(1,i,k)<qmin) ) then
+               a4(2,i,k) = a4(1,i,k)
+               a4(3,i,k) = a4(1,i,k)
+               a4(4,i,k) = 0.
+          else
+               a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+          endif
+        enddo
+     enddo
+
+  end select
+
+! Additional constraint to ensure positivity (moved outside loop iteration)
+  if ( iv==0 ) then
+     do k=3,km-2
+        call cs_limiters(im, extm(i1,k), a4(1,i1,k), 0)
+     enddo
+  endif
+
+!----------------------------------
+! Bottom layer subgrid constraints:
+!----------------------------------
+  if ( iv==0 ) then
+     do i=i1,i2
+        a4(3,i,km) = max(0., a4(3,i,km))
+     enddo
+  elseif ( iv .eq. -1 ) then
+      do i=i1,i2
+         if ( a4(3,i,km)*a4(1,i,km) <= 0. )  a4(3,i,km) = 0.
+      enddo
+  endif
+
+  do k=km-1,km
+     do i=i1,i2
+        a4(4,i,k) = 3.*(2.*a4(1,i,k) - (a4(2,i,k)+a4(3,i,k)))
+     enddo
+     if(k==(km-1)) call cs_limiters(im, extm(i1,k), a4(1,i1,k), 2)
+     if(k== km   ) call cs_limiters(im, extm(i1,k), a4(1,i1,k), 1)
+  enddo
+
+
+! remap diagnostics: where did the limiters change the unconstrained edges?
+ if (rmd_on .and. allocated(rmd_limcol)) then
+    if (i2 <= ubound(rmd_limcol,1) .and. km <= ubound(rmd_limcol,2)) then
+       do k=1,km
+          do i=i1,i2
+             rmd_tol = 1.e-5*max(abs(a4(1,i,k)), abs(a4(2,i,k)), abs(a4(3,i,k)), 1.e-3)
+             rmd_limcol(i,k) = 0.
+             if ( abs(a4(2,i,k)-qu(i,k)) > rmd_tol .or. abs(a4(3,i,k)-qu(i,k+1)) > rmd_tol ) rmd_limcol(i,k) = 1.
+          enddo
+       enddo
+    endif
+ endif
+
+ end subroutine scalar_profile
+
 !>@brief Optimized vertical profile reconstruction:
 !> Latest: Apr 2008 S.-J. Lin, NOAA/GFDL
- subroutine scalar_profile(a4, delp, km, i1, i2, iv, kord, qmin, qs)
+ subroutine scalar_profile_old(a4, delp, km, i1, i2, iv, kord, qmin, qs)
 ! Optimized vertical profile reconstruction:
 ! Latest: Apr 2008 S.-J. Lin, NOAA/GFDL
  integer, intent(in):: i1, i2
@@ -2285,7 +3334,7 @@ endif        ! end last_step check
      if(k== km   ) call cs_limiters(im, extm(i1,k), a4(1,i1,k), 1)
   enddo
 
- end subroutine scalar_profile
+ end subroutine scalar_profile_old
 
 !>@brief The subroutine 'cs_profile' performs the optimized vertical profile reconstruction:
 !>@date April 2008
